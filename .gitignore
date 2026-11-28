@@ -1,0 +1,19 @@
+# Python & PyCharm
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.idea/
+
+# PlatformIO / Visual Studio / VS Code
+.pio/
+.vscode/
+.vs/
+build/
+*.bin
+*.elf
+*.map
+
+# OS junk
+.DS_Store
+Thumbs.db
