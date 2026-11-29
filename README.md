@@ -7,8 +7,12 @@
 
 A custom-PCB digital smart pen built around an **ESP32-C3**, a **PMW3901** optical flow sensor, and a **BNO055** 9-DOF IMU. Unlike fixed-angle optical mice, the pen performs **real-time 3D perspective and tilt de-projection** at 50 Hz so you can write naturally at any hand posture, streaming telemetry to an interactive Pygame canvas with automatic grid typesetting and multi-stroke character grouping.
 
-<!-- Optional: add a demo GIF or PCB photo in an assets/ folder and uncomment below
+<!-- Tomorrow: uncomment once assets/demo.gif and YouTube video are ready
+## Demo
+
 ![Smart Pen Demo](assets/demo.gif)
+
+[![Watch Full Demo on YouTube](assets/video_thumb.png)](https://youtu.be/YOUR_VIDEO_ID)
 -->
 
 ---
@@ -28,7 +32,7 @@ A custom-PCB digital smart pen built around an **ESP32-C3**, a **PMW3901** optic
 
 ## How the 3D Sensor Fusion Works
 
-When an optical flow sensor is mounted on a tilted pen, raw `(dx, dy)` readings suffer from perspective foreshortening, non-orthogonal axis skew, and scale changes as the sensor height changes with pen tilt.
+When an optical flow sensor is mounted on a tilted pen, raw `(dx, dy)` readings suffer from perspective foreshortening, non-orthogonal axis skew, and scale changes as the sensor height varies with hand tilt.
 
 Because the PMW3901 and BNO055 are rigidly mounted on the same custom PCB, a multi-pose 3D calibration (36 controlled directional strokes across varied roll, pitch, and yaw postures) recovers:
 1. The orthonormal camera basis $(\mathbf{c}_x, \mathbf{c}_y, \mathbf{c}_z)$ expressed in the IMU body frame.
@@ -38,9 +42,18 @@ On every 20 ms cycle, the ESP32-C3 rotates the camera basis into the world frame
 
 ---
 
-## Hardware & Pinout
+## Hardware Design & Pinout
 
-Built on a custom ESP32-C3 PCB integrating the BNO055, PMW3901, and a tactile `DRAW` button:
+Click either preview below to open the full zoomable PDF schematic or PCB layout:
+
+| Schematic *(Click for full PDF)* | PCB Layout *(Click for full PDF)* |
+| :---: | :---: |
+| [![Schematic Preview](hardware/schematic.png)](hardware/schematic.pdf) | [![PCB Layout Preview](hardware/pcb_layout.png)](hardware/pcb_layout.pdf) |
+
+* **Full Zoomable Schematic:** [`hardware/schematic.pdf`](hardware/schematic.pdf)
+* **Full Zoomable PCB Layout:** [`hardware/pcb_layout.pdf`](hardware/pcb_layout.pdf)
+
+### ESP32-C3 Pinout
 
 | Peripheral | Protocol / Type | Signal | ESP32-C3 Pin | Notes |
 | :--- | :--- | :--- | :--- | :--- |
@@ -67,7 +80,11 @@ smart-pen/
 ├── software/
 │   ├── requirements.txt        # Python dependencies (pyserial, pygame)
 │   └── smart_pen_canvas.py     # Pygame Smart Grid Canvas application
-└── hardware/                   # Optional: PCB schematics & renders
+└── hardware/
+    ├── schematic.pdf           # Full zoomable schematic
+    ├── schematic.png           # Schematic preview thumbnail
+    ├── pcb_layout.pdf          # Full zoomable PCB layout
+    └── pcb_layout.png          # PCB layout preview thumbnail
 ```
 
 ---
@@ -75,9 +92,9 @@ smart-pen/
 ## Getting Started
 
 ### 1. Flash the ESP32-C3 Firmware
-1. Open the `firmware/` directory in PlatformIO / VS Code (or copy `firmware/src/main.cpp` into your ESP32-C3 Arduino project).
-2. Connect the ESP32-C3 board over USB and flash the firmware.
-3. Verify serial output at **115200 baud** (`PosX:...,PosY:...,Btn:...`), then close the Serial Monitor so the COM port is free for Python.
+1. Open `firmware/src/main.cpp` in your ESP32-C3 Arduino / PlatformIO environment.
+2. Connect the board over USB and flash the firmware.
+3. Verify serial output at **115200 baud** (`PosX:...,PosY:...,Btn:...`), then close the Serial Monitor to free the COM port.
 
 ### 2. Run the Python Canvas
 Install the required packages:
@@ -86,13 +103,13 @@ Install the required packages:
 pip install -r software/requirements.txt
 ```
 
-Launch the canvas connected to your ESP32 serial port (replace `COM11` with your board's port):
+Run with your ESP32 connected (replace `COM11` with your port):
 
 ```bash
 python software/smart_pen_canvas.py --port COM11 --baud 115200
 ```
 
-Or try the Smart Grid engine immediately with your mouse (no hardware required):
+Or run in mouse simulation mode (no hardware required):
 
 ```bash
 python software/smart_pen_canvas.py --sim
@@ -125,12 +142,3 @@ PosX:1.2450,PosY:-0.8312,Btn:1
 
 * `PosX`, `PosY`: Cumulative desk-frame position in normalized units.
 * `Btn`: `1` while the `DRAW` button (`IO6`) is pressed, `0` while hovering.
-
----
-
-## Roadmap
-
-* [ ] Wireless telemetry streaming over BLE / Wi-Fi (UDP).
-* [ ] Onboard angled LED illumination for consistent `SQUAL` on low-texture surfaces.
-* [ ] Stroke smoothing (Catmull-Rom spline interpolation) and pressure/tilt-based line width.
-* [ ] TinyML / lightweight neural network integration for real-time handwriting-to-text recognition.
