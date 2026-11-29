@@ -31,13 +31,20 @@ HUD_HEIGHT      = 54
 CELL_SIZE       = 50      # 50x50 px cells -> 20 columns x 15 rows
 CELL_PADDING    = 7
 
-SCALE_X         = 100.0
-SCALE_Y         = 100.0
-HEB_REF_BOX_PX  = 120.0   # Must match collect_hebrew.py (Yod ~30px, Vav ~75px, Nun Sofit ~120px)
+BASE_SCALE      = 100.0   # Reference calibration scale for Hebrew height router (22/38px)
+SCALE_X         = 125.0   # Snappier drawing sensitivity along X (tunable live with [ / ])
+SCALE_Y         = 125.0   # Snappier drawing sensitivity along Y (tunable live with [ / ])
+HOVER_GAIN      = 1.25     # Faster gliding when DRAW button is released (moving to next letter)
+HEB_REF_BOX_PX  = 120.0   # Optional reference height if preserve_scale=True is ever used
 
-CHAR_COMMIT_DELAY = 0.55  # Seconds after pen-up before locking character
-MERGE_MARGIN_PX   = 40    # Proximity margin around active bbox to merge strokes
+SMOOTH_DRAW_HZ  = 140.0   # Fast exponential chase while writing (silky, <5ms lag)
+SMOOTH_HOVER_HZ = 95.0    # Smooth gliding chase while hovering between letters
+
+CHAR_COMMIT_DELAY = 0.55  # Grace timer only when staying inside the merge zone
+MERGE_MARGIN_X    = 29    # Tight horizontal margin: starting outside commits previous char immediately
+MERGE_MARGIN_Y    = 28    # Slightly looser vertical margin for tall/dotted multi-stroke letters
 MIN_STROKE_LEN    = 2.0   # Ignore accidental micro-clicks
+MIN_POINT_DIST_PX = 0.75  # Avoid redundant sub-pixel points during 200Hz smoothing
 SNAP_ANIM_SEC     = 0.22  # Smooth glide duration into the target grid cell
 
 GRID_COLS = WIDTH // CELL_SIZE
@@ -100,9 +107,7 @@ def normalize_strokes_to_cell(strokes, col, row):
 def rasterize_strokes_to_28x28(strokes, preserve_scale=False, ref_box_px=HEB_REF_BOX_PX):
     """
     Render raw strokes into a 28x28 grayscale surface and tensor.
-    - ENG/NUM (preserve_scale=False): stretch to match EMNIST/MNIST 20x20 box.
-    - HEB (preserve_scale=True): keep true relative size against ref_box_px so
-      Yod, Vav, and Nun Sofit remain visually distinct.
+    Uses 4x supersampling (112x112 -> 56x56 -> 28x28) for clean anti-aliased strokes.
     """
     hi_size = 112
     inner = 88.0 if preserve_scale else 76.0
@@ -120,6 +125,7 @@ def rasterize_strokes_to_28x28(strokes, preserve_scale=False, ref_box_px=HEB_REF
     scale = inner / effective_dim
     center = hi_size * 0.5
 
+    # Thick rounded strokes at 4x resolution -> ~2.5px smooth strokes at 28x28
     stroke_w = 10
     radius = stroke_w // 2
 
@@ -145,6 +151,7 @@ def rasterize_strokes_to_28x28(strokes, preserve_scale=False, ref_box_px=HEB_REF
     raw_bytes = to_bytes_fn(surf_28, "RGB")
     img = torch.frombuffer(bytearray(raw_bytes), dtype=torch.uint8).view(28, 28, 3)[:, :, 0].float() / 255.0
 
+    # Normalize peak intensity so thin strokes match training contrast
     peak = img.max().item()
     if peak > 0.05:
         img = (img / peak).clamp(0.0, 1.0)
@@ -199,12 +206,14 @@ class PenRecognizer:
     def __init__(self, en_ckpt_path: str, he_ckpt_path: str = None):
         self.device = torch.device("cpu") if TORCH_AVAILABLE else None
 
+        # Main model (EMNIST / MNIST) for ENG and NUM modes
         self.en_model = None
         self.en_classes = []
         self.en_dataset = "none"
         self.eng_indices = []
         self.num_indices = []
 
+        # Dedicated Hebrew model with optional vertical-stroke height router
         self.he_model = None
         self.he_classes = []
         self.he_size_group = None
@@ -249,29 +258,28 @@ class PenRecognizer:
             return (self.he_model is not None) and (len(self.he_classes) > 0)
         return False
 
-    def _resolve_hebrew_label(self, raw_label: str, raw_h: float) -> str:
-        """Map the merged vertical-stroke token '|' to Yod / Vav / Nun Sofit by physical height."""
+    def _resolve_hebrew_label(self, raw_label: str, calibrated_h: float) -> str:
+        """Map the merged vertical-stroke token '|' to Yod / Vav / Nun Sofit by calibrated height."""
         if not self.he_size_group or raw_label != self.he_size_group.get("token"):
             return raw_label
 
         t1, t2 = self.he_size_group["thresholds_px"]
         labels = self.he_size_group["labels"]
-        if raw_h < t1:
+        if calibrated_h < t1:
             return labels[0]
-        if raw_h < t2:
+        if calibrated_h < t2:
             return labels[1]
         return labels[2]
 
-    def predict(self, strokes, charset_mode: str):
+    def predict(self, strokes, charset_mode: str, height_scale_correction: float = 1.0):
         """
         Return (surf_28, top_char, top_conf, top3_list).
         All shapes are scale-normalized to 28x28 for size-invariant CNN recognition,
-        while raw_h disambiguates Yod / Vav / Nun Sofit in HEB mode.
+        while calibrated height disambiguates Yod / Vav / Nun Sofit in HEB mode.
         """
         _, min_y, _, max_y = get_strokes_bbox(strokes)
-        raw_h = max_y - min_y
+        calibrated_h = (max_y - min_y) * height_scale_correction
 
-        # Always full scale-invariant rasterization (preserve_scale=False)
         surf_28, tensor = rasterize_strokes_to_28x28(strokes, preserve_scale=False)
         if tensor is None or not self.has_model_for(charset_mode):
             return surf_28, None, 0.0, []
@@ -287,6 +295,7 @@ class PenRecognizer:
 
         with torch.no_grad():
             logits = model(tensor.to(self.device))
+            # Mask out disallowed classes before softmax so probabilities re-normalize cleanly
             masked_logits = torch.full_like(logits, float("-inf"))
             masked_logits[:, allowed] = logits[:, allowed]
             probs = torch.softmax(masked_logits, dim=1)[0]
@@ -298,7 +307,7 @@ class PenRecognizer:
         for c, i in zip(confs, idxs):
             ch = classes[i.item()]
             if charset_mode == "HEB":
-                ch = self._resolve_hebrew_label(ch, raw_h)
+                ch = self._resolve_hebrew_label(ch, calibrated_h)
             top3.append((ch, c.item()))
 
         return surf_28, top3[0][0], top3[0][1], top3
@@ -385,7 +394,7 @@ def main():
     charset_modes = ["ENG", "NUM", "HEB"]
     charset_idx = 0
     if not recognizer.has_model_for("ENG") and recognizer.has_model_for("NUM"):
-        charset_idx = 1  # Default to NUM if an MNIST digits-only checkpoint is loaded
+        charset_idx = 1
 
     direction = "RTL" if charset_modes[charset_idx] == "HEB" else "LTR"
     render_font_mode = recognizer.any_ready
@@ -401,7 +410,12 @@ def main():
     is_drawing = False
     last_pen_up_time = None
 
+    # Live cursor and smooth-chase state
     cursor_x, cursor_y = canvas_center_px()
+    target_x, target_y = cursor_x, cursor_y
+    pen_btn_state = 0
+    scale_x, scale_y = SCALE_X, SCALE_Y
+    last_frame_time = time.time()
     last_val_x = None
     last_val_y = None
     commit_delay = CHAR_COMMIT_DELAY
@@ -427,7 +441,8 @@ def main():
 
     def reset_board():
         nonlocal glyphs, occupied, freehand_strokes, active_strokes
-        nonlocal grid_col, grid_row, cursor_x, cursor_y, is_drawing, last_pen_up_time
+        nonlocal grid_col, grid_row, cursor_x, cursor_y, target_x, target_y
+        nonlocal is_drawing, last_pen_up_time
         glyphs = []
         occupied = {}
         freehand_strokes = []
@@ -437,6 +452,7 @@ def main():
         grid_col = GRID_COLS - 1 if direction == "RTL" else 0
         grid_row = 0
         cursor_x, cursor_y = canvas_center_px()
+        target_x, target_y = cursor_x, cursor_y
 
     def commit_active_character(now):
         nonlocal active_strokes, last_pen_up_time, grid_col, grid_row
@@ -453,11 +469,16 @@ def main():
                 valid_strokes = filtered
 
         charset_mode = charset_modes[charset_idx]
-        surf_28, pred_char, pred_conf, top3 = recognizer.predict(valid_strokes, charset_mode)
+        # Keep Hebrew Yod/Vav/Nun Sofit height router calibrated regardless of live sensitivity
+        h_corr = 1.0 if args.sim else (BASE_SCALE / max(scale_y, 1.0))
+        surf_28, pred_char, pred_conf, top3 = recognizer.predict(
+            valid_strokes, charset_mode, height_scale_correction=h_corr
+        )
         if pred_char is not None:
             _, min_y, _, max_y = get_strokes_bbox(valid_strokes)
+            cal_h = (max_y - min_y) * h_corr
             top_str = ", ".join(f"{ch}:{cf*100:.0f}%" for ch, cf in top3)
-            print(f"[AI:{charset_mode}] Predicted '{pred_char}' ({pred_conf*100:.1f}%) | Top-3: {top_str}")
+            print(f"[AI:{charset_mode}] Predicted '{pred_char}' ({pred_conf*100:.1f}%) | H={cal_h:.0f}px | Top-3: {top_str}")
 
         mode = modes[mode_idx]
         if mode == "TYPEWRITER":
@@ -497,7 +518,11 @@ def main():
                 if not is_drawing:
                     freehand_strokes.append([])
                     is_drawing = True
-                freehand_strokes[-1].append((px, py))
+                if (
+                    not freehand_strokes[-1]
+                    or math.hypot(px - freehand_strokes[-1][-1][0], py - freehand_strokes[-1][-1][1]) >= MIN_POINT_DIST_PX
+                ):
+                    freehand_strokes[-1].append((px, py))
             else:
                 is_drawing = False
             return
@@ -507,28 +532,36 @@ def main():
                 if active_strokes:
                     min_x, min_y, max_x, max_y = get_strokes_bbox(active_strokes)
                     inside_merge_zone = (
-                        (min_x - MERGE_MARGIN_PX) <= px <= (max_x + MERGE_MARGIN_PX) and
-                        (min_y - MERGE_MARGIN_PX) <= py <= (max_y + MERGE_MARGIN_PX)
+                        (min_x - MERGE_MARGIN_X) <= px <= (max_x + MERGE_MARGIN_X) and
+                        (min_y - MERGE_MARGIN_Y) <= py <= (max_y + MERGE_MARGIN_Y)
                     )
                     if not inside_merge_zone:
+                        # Immediately commit previous character without waiting for grace timer
                         commit_active_character(now)
 
                 active_strokes.append([])
                 is_drawing = True
                 last_pen_up_time = None
 
-            active_strokes[-1].append((px, py))
+            # Avoid appending redundant sub-pixel duplicate points during 200Hz smoothing
+            if (
+                not active_strokes[-1]
+                or math.hypot(px - active_strokes[-1][-1][0], py - active_strokes[-1][-1][1]) >= MIN_POINT_DIST_PX
+            ):
+                active_strokes[-1].append((px, py))
         else:
             if is_drawing:
                 is_drawing = False
                 last_pen_up_time = now
 
     print("Smart Pen AI Canvas Ready!")
-    print("Keys: [L] ENG/NUM/HEB | [R] Font/Stroke | [M] Mode | [D] LTR/RTL | [TAB] Space | [ENTER] NewLine | [BKSP] Undo | [SPACE] Clear")
+    print("Keys: [L] ENG/NUM/HEB | [R] Font/Stroke | [M] Mode | [D] LTR/RTL | [[ / ]] Sensitivity | [+/-] Delay | [C] Center | [SPACE] Clear")
 
     running = True
     while running:
         now = time.time()
+        dt = min(0.05, max(1e-4, now - last_frame_time))
+        last_frame_time = now
 
         # 1. Handle Keyboard & Window Events
         for event in pygame.event.get():
@@ -590,17 +623,30 @@ def main():
 
                 elif event.key == pygame.K_c:
                     cursor_x, cursor_y = canvas_center_px()
+                    target_x, target_y = cursor_x, cursor_y
+
+                elif event.key == pygame.K_RIGHTBRACKET:
+                    scale_x = min(300.0, scale_x + 15.0)
+                    scale_y = min(300.0, scale_y + 15.0)
+                    print(f"Sensitivity -> {scale_x:.0f} (Hover: {scale_x * HOVER_GAIN:.0f})")
+
+                elif event.key == pygame.K_LEFTBRACKET:
+                    scale_x = max(50.0, scale_x - 15.0)
+                    scale_y = max(50.0, scale_y - 15.0)
+                    print(f"Sensitivity -> {scale_x:.0f} (Hover: {scale_x * HOVER_GAIN:.0f})")
 
                 elif event.key in (pygame.K_EQUALS, pygame.K_PLUS, pygame.K_KP_PLUS):
                     commit_delay = min(1.50, round(commit_delay + 0.05, 2))
+
                 elif event.key in (pygame.K_MINUS, pygame.K_KP_MINUS):
                     commit_delay = max(0.20, round(commit_delay - 0.05, 2))
 
-        # 2. Read Input Samples
+        # 2. Read Input Samples with Hover Gain & 50Hz -> 200Hz Smooth Chase
         if args.sim:
             mx, my = pygame.mouse.get_pos()
             my = max(HUD_HEIGHT, min(HEIGHT - 1, my))
             cursor_x, cursor_y = float(mx), float(my)
+            target_x, target_y = cursor_x, cursor_y
             btn = 1 if pygame.mouse.get_pressed()[0] else 0
             handle_pen_sample(cursor_x, cursor_y, btn, now)
         else:
@@ -617,6 +663,7 @@ def main():
                             if last_val_x is None or last_val_y is None:
                                 last_val_x = val_x
                                 last_val_y = val_y
+                                pen_btn_state = btn_pressed
                                 continue
 
                             dx = val_x - last_val_x
@@ -624,12 +671,24 @@ def main():
                             last_val_x = val_x
                             last_val_y = val_y
 
-                            cursor_x = max(0.0, min(float(WIDTH - 1), cursor_x + dx * SCALE_X))
-                            cursor_y = max(float(HUD_HEIGHT), min(float(HEIGHT - 1), cursor_y - dy * SCALE_Y))
+                            gain = 1.0 if btn_pressed == 1 else HOVER_GAIN
+                            target_x = max(0.0, min(float(WIDTH - 1), target_x + dx * scale_x * gain))
+                            target_y = max(float(HUD_HEIGHT), min(float(HEIGHT - 1), target_y - dy * scale_y * gain))
 
-                            handle_pen_sample(cursor_x, cursor_y, btn_pressed, now)
+                            # Snap immediately on button transitions to prevent stroke-start drag tails
+                            if btn_pressed != pen_btn_state:
+                                cursor_x, cursor_y = target_x, target_y
+                                pen_btn_state = btn_pressed
+                                handle_pen_sample(cursor_x, cursor_y, pen_btn_state, now)
                 except ValueError:
                     pass
+
+            # Smoothly interpolate cursor between 50Hz serial packets at 200Hz frame rate
+            chase_hz = SMOOTH_DRAW_HZ if pen_btn_state == 1 else SMOOTH_HOVER_HZ
+            alpha = 1.0 - math.exp(-chase_hz * dt)
+            cursor_x += (target_x - cursor_x) * alpha
+            cursor_y += (target_y - cursor_y) * alpha
+            handle_pen_sample(cursor_x, cursor_y, pen_btn_state, now)
 
         # 3. Check Multi-Stroke Commit Timeout
         if (not is_drawing) and active_strokes and (last_pen_up_time is not None):
@@ -667,19 +726,22 @@ def main():
             else:
                 draw_stroke_list(screen, g.get_display_strokes(now), (245, 248, 255), 3)
 
-        # Render active strokes + lock countdown bar
+        # Render active strokes + asymmetric merge-zone border (turns green when ready for instant commit)
         if active_strokes:
             draw_stroke_list(screen, active_strokes, (80, 235, 255), 3)
             min_x, min_y, max_x, max_y = get_strokes_bbox(active_strokes)
-            bx = int(min_x - 6)
-            by = int(min_y - 6)
-            bw = max(12, int((max_x - min_x) + 12))
-            bh = max(12, int((max_y - min_y) + 12))
-            pygame.draw.rect(screen, (60, 150, 175), (bx, by, bw, bh), 1)
+            mz_x = int(min_x - MERGE_MARGIN_X)
+            mz_y = int(min_y - MERGE_MARGIN_Y)
+            mz_w = max(12, int((max_x - min_x) + 2 * MERGE_MARGIN_X))
+            mz_h = max(12, int((max_y - min_y) + 2 * MERGE_MARGIN_Y))
+
+            cursor_outside_mz = not (mz_x <= cursor_x <= mz_x + mz_w and mz_y <= cursor_y <= mz_y + mz_h)
+            box_color = (90, 230, 140) if (not is_drawing and cursor_outside_mz) else (60, 150, 175)
+            pygame.draw.rect(screen, box_color, (mz_x, mz_y, mz_w, mz_h), 1)
 
             if not is_drawing and last_pen_up_time is not None:
                 frac = min(1.0, (now - last_pen_up_time) / commit_delay)
-                pygame.draw.rect(screen, (80, 235, 255), (bx, by + bh + 3, int(bw * frac), 3))
+                pygame.draw.rect(screen, (80, 235, 255), (mz_x, mz_y + mz_h + 3, int(mz_w * frac), 3))
 
         # AI Inspector Panel (bottom-left): shows 28x28 CNN input + Top-3 predictions
         if glyphs and glyphs[-1].surf_28 is not None:
@@ -722,9 +784,9 @@ def main():
 
         hud_left = (
             f"MODE: {mode} [M] | SET: {charset_mode} [L] | DIR: {direction} [D] | "
-            f"{ai_tag} | DELAY: {commit_delay:.2f}s | N: {len(glyphs)}"
+            f"{ai_tag} | SENS: {scale_x:.0f} | DLY: {commit_delay:.2f}s | N: {len(glyphs)}"
         )
-        hud_right = "[L] ENG/NUM/HEB  [TAB] Space  [ENTER] NewLine  [BKSP] Undo  [+/-] Delay  [C] Center  [SPACE] Clear"
+        hud_right = "[[ / ]] Sens  [+/-] Delay  [TAB] Space  [ENTER] NewLine  [BKSP] Undo  [C] Center  [SPACE] Clear"
         screen.blit(hud_font.render(hud_left, True, (255, 225, 110)), (12, 7))
         screen.blit(small_font.render(hud_right, True, (150, 165, 185)), (12, 31))
 
