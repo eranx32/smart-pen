@@ -1,25 +1,40 @@
 import argparse
 import math
+import os
 import sys
 import time
 import pygame
 import serial
 
+# Optional PyTorch inference imports (graceful fallback if not installed yet)
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+try:
+    import torch
+    from ml.model import load_checkpoint
+    TORCH_AVAILABLE = True
+except Exception:
+    TORCH_AVAILABLE = False
+
 # ============================================================
 # Default Configuration
 # ============================================================
-DEFAULT_PORT    = "COM11"
-BAUD_RATE       = 115200
+DEFAULT_PORT         = "COM11"
+BAUD_RATE            = 115200
+DEFAULT_MODEL        = os.path.join(SCRIPT_DIR, "models", "tiny_pen_cnn.pt")
+DEFAULT_HEBREW_MODEL = os.path.join(SCRIPT_DIR, "models", "tiny_pen_hebrew_cnn.pt")
 
 WIDTH, HEIGHT   = 1000, 800
-HUD_HEIGHT      = 50
+HUD_HEIGHT      = 54
 CELL_SIZE       = 50      # 50x50 px cells -> 20 columns x 15 rows
-CELL_PADDING    = 7       # Inner margin inside each grid cell
+CELL_PADDING    = 7
 
 SCALE_X         = 100.0
 SCALE_Y         = 100.0
+HEB_REF_BOX_PX  = 120.0   # Must match collect_hebrew.py (Yod ~30px, Vav ~75px, Nun Sofit ~120px)
 
-# Multi-stroke grouping parameters (for characters like Hebrew He, Qof, Alef)
 CHAR_COMMIT_DELAY = 0.55  # Seconds after pen-up before locking character
 MERGE_MARGIN_PX   = 40    # Proximity margin around active bbox to merge strokes
 MIN_STROKE_LEN    = 2.0   # Ignore accidental micro-clicks
@@ -30,7 +45,7 @@ GRID_ROWS = (HEIGHT - HUD_HEIGHT) // CELL_SIZE
 
 
 # ============================================================
-# Geometry & Normalization Helpers
+# Geometry, Rasterization & Normalization Helpers
 # ============================================================
 def get_strokes_bbox(strokes):
     xs = [pt[0] for s in strokes for pt in s]
@@ -67,8 +82,6 @@ def normalize_strokes_to_cell(strokes, col, row):
 
     inner = CELL_SIZE - 2 * CELL_PADDING
     max_dim = max(w, h, 1.0)
-
-    # Prevent tiny glyphs (like Hebrew Yod or periods) from blowing up to full cell size
     effective_dim = max(max_dim, CELL_SIZE * 0.45)
     scale = min(inner / effective_dim, 1.15)
 
@@ -84,6 +97,62 @@ def normalize_strokes_to_cell(strokes, col, row):
     return normalized
 
 
+def rasterize_strokes_to_28x28(strokes, preserve_scale=False, ref_box_px=HEB_REF_BOX_PX):
+    """
+    Render raw strokes into a 28x28 grayscale surface and tensor.
+    - ENG/NUM (preserve_scale=False): stretch to match EMNIST/MNIST 20x20 box.
+    - HEB (preserve_scale=True): keep true relative size against ref_box_px so
+      Yod, Vav, and Nun Sofit remain visually distinct.
+    """
+    hi_size = 112
+    inner = 88.0 if preserve_scale else 76.0
+    surf_hi = pygame.Surface((hi_size, hi_size))
+    surf_hi.fill((0, 0, 0))
+
+    min_x, min_y, max_x, max_y = get_strokes_bbox(strokes)
+    w = max_x - min_x
+    h = max_y - min_y
+    raw_cx = (min_x + max_x) * 0.5
+    raw_cy = (min_y + max_y) * 0.5
+
+    max_dim = max(w, h, 1.0)
+    effective_dim = max(max_dim, ref_box_px) if preserve_scale else max_dim
+    scale = inner / effective_dim
+    center = hi_size * 0.5
+
+    stroke_w = 10
+    radius = stroke_w // 2
+
+    for s in strokes:
+        pts = [
+            (center + (x - raw_cx) * scale, center + (y - raw_cy) * scale)
+            for (x, y) in s
+        ]
+        if len(pts) >= 2:
+            pygame.draw.lines(surf_hi, (255, 255, 255), False, pts, stroke_w)
+            for p in pts:
+                pygame.draw.circle(surf_hi, (255, 255, 255), (int(p[0]), int(p[1])), radius)
+        elif len(pts) == 1:
+            pygame.draw.circle(surf_hi, (255, 255, 255), (int(pts[0][0]), int(pts[0][1])), radius + 1)
+
+    surf_mid = pygame.transform.smoothscale(surf_hi, (56, 56))
+    surf_28 = pygame.transform.smoothscale(surf_mid, (28, 28))
+
+    if not TORCH_AVAILABLE:
+        return surf_28, None
+
+    to_bytes_fn = getattr(pygame.image, "tobytes", pygame.image.tostring)
+    raw_bytes = to_bytes_fn(surf_28, "RGB")
+    img = torch.frombuffer(bytearray(raw_bytes), dtype=torch.uint8).view(28, 28, 3)[:, :, 0].float() / 255.0
+
+    peak = img.max().item()
+    if peak > 0.05:
+        img = (img / peak).clamp(0.0, 1.0)
+
+    tensor = img.unsqueeze(0).unsqueeze(0)  # Shape: (1, 1, 28, 28)
+    return surf_28, tensor
+
+
 def find_free_spatial_cell(start_col, start_row, direction, occupied):
     """Return (start_col, start_row) if free, else nudge to nearest free cell."""
     col = max(0, min(GRID_COLS - 1, start_col))
@@ -93,21 +162,18 @@ def find_free_spatial_cell(start_col, start_row, direction, occupied):
 
     step = -1 if direction == "RTL" else 1
 
-    # 1. Search ahead in writing direction on the same row
     c = col + step
     while 0 <= c < GRID_COLS:
         if (c, row) not in occupied:
             return c, row
         c += step
 
-    # 2. Search opposite direction on the same row
     c = col - step
     while 0 <= c < GRID_COLS:
         if (c, row) not in occupied:
             return c, row
         c -= step
 
-    # 3. Fallback: scan rows downward from the current row
     for r_off in range(1, GRID_ROWS):
         r = (row + r_off) % GRID_ROWS
         col_order = range(GRID_COLS - 1, -1, -1) if direction == "RTL" else range(GRID_COLS)
@@ -127,15 +193,136 @@ def draw_stroke_list(surface, strokes, color, width=3):
 
 
 # ============================================================
-# Animated Committed Glyph
+# Multi-Mode CNN Recognizer (ENG/NUM Masking + HEB Size Router)
+# ============================================================
+class PenRecognizer:
+    def __init__(self, en_ckpt_path: str, he_ckpt_path: str = None):
+        self.device = torch.device("cpu") if TORCH_AVAILABLE else None
+
+        self.en_model = None
+        self.en_classes = []
+        self.en_dataset = "none"
+        self.eng_indices = []
+        self.num_indices = []
+
+        self.he_model = None
+        self.he_classes = []
+        self.he_size_group = None
+
+        if not TORCH_AVAILABLE:
+            print("PyTorch not installed -> running in raw-stroke mode.")
+            return
+
+        if en_ckpt_path and os.path.isfile(en_ckpt_path):
+            self.en_model, self.en_classes, self.en_dataset = load_checkpoint(en_ckpt_path, self.device)
+            self.eng_indices = [i for i, c in enumerate(self.en_classes) if c.isalpha()]
+            self.num_indices = [i for i, c in enumerate(self.en_classes) if c.isdigit()]
+            print(
+                f"Loaded main CNN [{self.en_dataset.upper()}] "
+                f"({len(self.eng_indices)} ENG letters, {len(self.num_indices)} NUM digits)"
+            )
+        else:
+            print(f"Main model not found ({en_ckpt_path}) -> ENG/NUM will use raw strokes.")
+
+        if he_ckpt_path and os.path.isfile(he_ckpt_path):
+            self.he_model, self.he_classes, _ = load_checkpoint(he_ckpt_path, self.device)
+            ckpt_meta = torch.load(he_ckpt_path, map_location=self.device, weights_only=False)
+            self.he_size_group = ckpt_meta.get("size_group", None)
+            router_info = ""
+            if self.he_size_group:
+                t1, t2 = self.he_size_group["thresholds_px"]
+                router_info = f" + Height Router (<{t1}px / <{t2}px)"
+            print(f"Loaded Hebrew CNN ({len(self.he_classes)} shape classes{router_info}) from {he_ckpt_path}")
+        else:
+            print("Hebrew model not found yet -> HEB mode ready as aligned raw-stroke fallback.")
+
+    @property
+    def any_ready(self) -> bool:
+        return (self.en_model is not None) or (self.he_model is not None)
+
+    def has_model_for(self, charset_mode: str) -> bool:
+        if charset_mode == "ENG":
+            return (self.en_model is not None) and (len(self.eng_indices) > 0)
+        if charset_mode == "NUM":
+            return (self.en_model is not None) and (len(self.num_indices) > 0)
+        if charset_mode == "HEB":
+            return (self.he_model is not None) and (len(self.he_classes) > 0)
+        return False
+
+    def _resolve_hebrew_label(self, raw_label: str, raw_h: float) -> str:
+        """Map the merged vertical-stroke token '|' to Yod / Vav / Nun Sofit by physical height."""
+        if not self.he_size_group or raw_label != self.he_size_group.get("token"):
+            return raw_label
+
+        t1, t2 = self.he_size_group["thresholds_px"]
+        labels = self.he_size_group["labels"]
+        if raw_h < t1:
+            return labels[0]
+        if raw_h < t2:
+            return labels[1]
+        return labels[2]
+
+    def predict(self, strokes, charset_mode: str):
+        """
+        Return (surf_28, top_char, top_conf, top3_list).
+        All shapes are scale-normalized to 28x28 for size-invariant CNN recognition,
+        while raw_h disambiguates Yod / Vav / Nun Sofit in HEB mode.
+        """
+        _, min_y, _, max_y = get_strokes_bbox(strokes)
+        raw_h = max_y - min_y
+
+        # Always full scale-invariant rasterization (preserve_scale=False)
+        surf_28, tensor = rasterize_strokes_to_28x28(strokes, preserve_scale=False)
+        if tensor is None or not self.has_model_for(charset_mode):
+            return surf_28, None, 0.0, []
+
+        if charset_mode == "HEB":
+            model = self.he_model
+            classes = self.he_classes
+            allowed = list(range(len(classes)))
+        else:
+            model = self.en_model
+            classes = self.en_classes
+            allowed = self.eng_indices if charset_mode == "ENG" else self.num_indices
+
+        with torch.no_grad():
+            logits = model(tensor.to(self.device))
+            masked_logits = torch.full_like(logits, float("-inf"))
+            masked_logits[:, allowed] = logits[:, allowed]
+            probs = torch.softmax(masked_logits, dim=1)[0]
+
+            k = min(3, len(allowed))
+            confs, idxs = torch.topk(probs, k=k)
+
+        top3 = []
+        for c, i in zip(confs, idxs):
+            ch = classes[i.item()]
+            if charset_mode == "HEB":
+                ch = self._resolve_hebrew_label(ch, raw_h)
+            top3.append((ch, c.item()))
+
+        return surf_28, top3[0][0], top3[0][1], top3
+
+
+# ============================================================
+# Animated Committed Glyph (Supports both Raw Strokes & Font)
 # ============================================================
 class GridGlyph:
-    def __init__(self, raw_strokes, col, row, created_at):
+    def __init__(self, raw_strokes, col, row, created_at,
+                 pred_char=None, pred_conf=0.0, top3=None, surf_28=None, charset_mode="ENG"):
         self.raw_strokes = raw_strokes
         self.target_strokes = normalize_strokes_to_cell(raw_strokes, col, row)
         self.col = col
         self.row = row
         self.created_at = created_at
+        self.pred_char = pred_char
+        self.pred_conf = pred_conf
+        self.top3 = top3 or []
+        self.surf_28 = surf_28
+        self.charset_mode = charset_mode
+
+    def is_settled(self, now) -> bool:
+        return (now - self.created_at) >= SNAP_ANIM_SEC
 
     def get_display_strokes(self, now):
         elapsed = now - self.created_at
@@ -143,7 +330,7 @@ class GridGlyph:
             return self.target_strokes
 
         t = max(0.0, min(1.0, elapsed / SNAP_ANIM_SEC))
-        ease = 1.0 - (1.0 - t) ** 3  # Smooth ease-out cubic
+        ease = 1.0 - (1.0 - t) ** 3
 
         blended = []
         for s_raw, s_dst in zip(self.raw_strokes, self.target_strokes):
@@ -159,10 +346,12 @@ class GridGlyph:
 # Main Application
 # ============================================================
 def parse_args():
-    parser = argparse.ArgumentParser(description="Smart Pen Auto-Aligned Grid Canvas")
+    parser = argparse.ArgumentParser(description="Smart Pen Auto-Aligned Grid Canvas + Multi-Mode CNN")
     parser.add_argument("--port", default=DEFAULT_PORT, help="Serial COM port (default: COM11)")
     parser.add_argument("--baud", type=int, default=BAUD_RATE, help="Serial baud rate (default: 115200)")
     parser.add_argument("--sim", action="store_true", help="Run with mouse simulation instead of ESP32")
+    parser.add_argument("--model", default=DEFAULT_MODEL, help="Path to EMNIST/MNIST checkpoint")
+    parser.add_argument("--hebrew-model", default=DEFAULT_HEBREW_MODEL, help="Optional path to Hebrew CNN checkpoint")
     return parser.parse_args()
 
 
@@ -176,19 +365,30 @@ def main():
             ser.reset_input_buffer()
         except Exception as e:
             print(f"Serial Error ({args.port}): {e}")
-            print("Tip: Run with --sim to test the grid layout using your mouse.")
+            print("Tip: Run with --sim to test handwriting recognition with your mouse.")
             sys.exit(1)
+
+    recognizer = PenRecognizer(args.model, args.hebrew_model)
 
     pygame.init()
     screen = pygame.display.set_mode((WIDTH, HEIGHT))
-    pygame.display.set_caption("Smart Pen - Auto-Aligned Grid Canvas")
-    hud_font = pygame.font.SysFont("consolas", 16)
+    pygame.display.set_caption("Smart Pen - Live AI Handwriting to Font")
+    hud_font = pygame.font.SysFont("consolas", 15)
     small_font = pygame.font.SysFont("consolas", 13)
+    glyph_font = pygame.font.SysFont("segoeui", 34, bold=True)
     clock = pygame.time.Clock()
 
     modes = ["TYPEWRITER", "SPATIAL", "FREEHAND"]
     mode_idx = 0
-    direction = "RTL"  # "RTL" for Hebrew, "LTR" for English / Numbers
+
+    # Character set / language recognition mode: ENG (letters), NUM (digits), HEB (Hebrew)
+    charset_modes = ["ENG", "NUM", "HEB"]
+    charset_idx = 0
+    if not recognizer.has_model_for("ENG") and recognizer.has_model_for("NUM"):
+        charset_idx = 1  # Default to NUM if an MNIST digits-only checkpoint is loaded
+
+    direction = "RTL" if charset_modes[charset_idx] == "HEB" else "LTR"
+    render_font_mode = recognizer.any_ready
 
     grid_col = GRID_COLS - 1 if direction == "RTL" else 0
     grid_row = 0
@@ -252,17 +452,24 @@ def main():
             if filtered:
                 valid_strokes = filtered
 
+        charset_mode = charset_modes[charset_idx]
+        surf_28, pred_char, pred_conf, top3 = recognizer.predict(valid_strokes, charset_mode)
+        if pred_char is not None:
+            _, min_y, _, max_y = get_strokes_bbox(valid_strokes)
+            top_str = ", ".join(f"{ch}:{cf*100:.0f}%" for ch, cf in top3)
+            print(f"[AI:{charset_mode}] Predicted '{pred_char}' ({pred_conf*100:.1f}%) | Top-3: {top_str}")
+
         mode = modes[mode_idx]
         if mode == "TYPEWRITER":
             target_col, target_row = grid_col, grid_row
             if (target_col, target_row) in occupied:
                 target_col, target_row = find_free_spatial_cell(target_col, target_row, direction, occupied)
 
-            glyph = GridGlyph(valid_strokes, target_col, target_row, now)
+            glyph = GridGlyph(valid_strokes, target_col, target_row, now,
+                              pred_char, pred_conf, top3, surf_28, charset_mode)
             glyphs.append(glyph)
             occupied[(target_col, target_row)] = glyph
 
-            # Advance only the target cell; keep pen cursor where user writes
             grid_col, grid_row = target_col, target_row
             advance_grid_cursor(1)
 
@@ -274,7 +481,8 @@ def main():
             raw_row = int((raw_cy - HUD_HEIGHT) // CELL_SIZE)
 
             target_col, target_row = find_free_spatial_cell(raw_col, raw_row, direction, occupied)
-            glyph = GridGlyph(valid_strokes, target_col, target_row, now)
+            glyph = GridGlyph(valid_strokes, target_col, target_row, now,
+                              pred_char, pred_conf, top3, surf_28, charset_mode)
             glyphs.append(glyph)
             occupied[(target_col, target_row)] = glyph
 
@@ -315,8 +523,8 @@ def main():
                 is_drawing = False
                 last_pen_up_time = now
 
-    print("Smart Grid Canvas Ready!")
-    print("Keys: [M] Mode | [D] RTL/LTR | [TAB] Space | [ENTER] New Line | [BACKSPACE] Undo | [C] Center | [SPACE] Clear | [+/-] Delay")
+    print("Smart Pen AI Canvas Ready!")
+    print("Keys: [L] ENG/NUM/HEB | [R] Font/Stroke | [M] Mode | [D] LTR/RTL | [TAB] Space | [ENTER] NewLine | [BKSP] Undo | [SPACE] Clear")
 
     running = True
     while running:
@@ -330,6 +538,20 @@ def main():
             if event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_SPACE:
                     reset_board()
+
+                elif event.key == pygame.K_l:
+                    if active_strokes:
+                        commit_active_character(now)
+                    charset_idx = (charset_idx + 1) % len(charset_modes)
+                    new_charset = charset_modes[charset_idx]
+                    direction = "RTL" if new_charset == "HEB" else "LTR"
+                    if not glyphs:
+                        grid_col = GRID_COLS - 1 if direction == "RTL" else 0
+                    print(f"Character Set -> {new_charset} (Direction: {direction})")
+
+                elif event.key == pygame.K_r:
+                    if recognizer.any_ready:
+                        render_font_mode = not render_font_mode
 
                 elif event.key == pygame.K_m:
                     if active_strokes:
@@ -417,6 +639,7 @@ def main():
         # 4. Render Frame
         screen.fill((12, 14, 18))
         mode = modes[mode_idx]
+        charset_mode = charset_modes[charset_idx]
 
         if mode != "FREEHAND":
             grid_color = (28, 32, 40)
@@ -433,9 +656,18 @@ def main():
 
         draw_stroke_list(screen, freehand_strokes, (240, 240, 240), 3)
 
+        # Render committed glyphs (strokes fly in, then morph into crisp font if available)
         for g in glyphs:
-            draw_stroke_list(screen, g.get_display_strokes(now), (245, 248, 255), 3)
+            if render_font_mode and g.pred_char is not None and g.is_settled(now):
+                color = (245, 250, 255) if g.pred_conf >= 0.65 else (255, 215, 110)
+                txt_surf = glyph_font.render(g.pred_char, True, color)
+                cx, cy = cell_center_px(g.col, g.row)
+                rect = txt_surf.get_rect(center=(int(cx), int(cy)))
+                screen.blit(txt_surf, rect)
+            else:
+                draw_stroke_list(screen, g.get_display_strokes(now), (245, 248, 255), 3)
 
+        # Render active strokes + lock countdown bar
         if active_strokes:
             draw_stroke_list(screen, active_strokes, (80, 235, 255), 3)
             min_x, min_y, max_x, max_y = get_strokes_bbox(active_strokes)
@@ -449,15 +681,54 @@ def main():
                 frac = min(1.0, (now - last_pen_up_time) / commit_delay)
                 pygame.draw.rect(screen, (80, 235, 255), (bx, by + bh + 3, int(bw * frac), 3))
 
+        # AI Inspector Panel (bottom-left): shows 28x28 CNN input + Top-3 predictions
+        if glyphs and glyphs[-1].surf_28 is not None:
+            last_g = glyphs[-1]
+            panel_w, panel_h = 258, 104
+            px0, py0 = 12, HEIGHT - panel_h - 12
+            pygame.draw.rect(screen, (20, 24, 32), (px0, py0, panel_w, panel_h), border_radius=6)
+            pygame.draw.rect(screen, (60, 75, 95), (px0, py0, panel_w, panel_h), 1, border_radius=6)
+
+            preview = pygame.transform.scale(last_g.surf_28, (84, 84))
+            screen.blit(preview, (px0 + 10, py0 + 10))
+            pygame.draw.rect(screen, (80, 180, 255), (px0 + 10, py0 + 10, 84, 84), 1)
+
+            title = small_font.render(f"CNN [{last_g.charset_mode}] 28x28", True, (150, 175, 200))
+            screen.blit(title, (px0 + 104, py0 + 8))
+
+            if last_g.top3:
+                for i, (ch, conf) in enumerate(last_g.top3):
+                    ry = py0 + 30 + i * 22
+                    bar_color = (80, 235, 160) if i == 0 else (90, 130, 175)
+                    lbl = hud_font.render(f"{ch} {conf*100:4.0f}%", True, (235, 240, 245))
+                    screen.blit(lbl, (px0 + 104, ry))
+                    bar_w = int(68 * conf)
+                    pygame.draw.rect(screen, (40, 48, 60), (px0 + 178, ry + 5, 68, 8))
+                    pygame.draw.rect(screen, bar_color, (px0 + 178, ry + 5, bar_w, 8))
+            else:
+                msg = small_font.render("No model for mode", True, (255, 190, 100))
+                sub = small_font.render("(Raw stroke shown)", True, (140, 150, 165))
+                screen.blit(msg, (px0 + 104, py0 + 38))
+                screen.blit(sub, (px0 + 104, py0 + 58))
+
         # Top HUD bar
         pygame.draw.rect(screen, (22, 26, 34), (0, 0, WIDTH, HUD_HEIGHT))
         pygame.draw.line(screen, (55, 65, 80), (0, HUD_HEIGHT), (WIDTH, HUD_HEIGHT), 1)
 
-        hud_left = f"MODE: {mode} [M] | DIR: {direction} [D] | DELAY: {commit_delay:.2f}s [+/-] | CHARS: {len(glyphs)}"
-        hud_right = "[TAB] Space  [ENTER] NewLine  [BKSP] Undo  [C] CenterPen  [SPACE] Clear"
-        screen.blit(hud_font.render(hud_left, True, (255, 225, 110)), (12, 8))
-        screen.blit(small_font.render(hud_right, True, (150, 165, 185)), (12, 30))
+        if recognizer.has_model_for(charset_mode):
+            ai_tag = f"AI: {'FONT' if render_font_mode else 'STROKE'} [R]"
+        else:
+            ai_tag = f"AI: NO {charset_mode} MODEL"
 
+        hud_left = (
+            f"MODE: {mode} [M] | SET: {charset_mode} [L] | DIR: {direction} [D] | "
+            f"{ai_tag} | DELAY: {commit_delay:.2f}s | N: {len(glyphs)}"
+        )
+        hud_right = "[L] ENG/NUM/HEB  [TAB] Space  [ENTER] NewLine  [BKSP] Undo  [+/-] Delay  [C] Center  [SPACE] Clear"
+        screen.blit(hud_font.render(hud_left, True, (255, 225, 110)), (12, 7))
+        screen.blit(small_font.render(hud_right, True, (150, 165, 185)), (12, 31))
+
+        # Live pen cursor
         cursor_color = (0, 255, 120) if is_drawing else (255, 70, 70)
         pygame.draw.circle(screen, cursor_color, (int(cursor_x), int(cursor_y)), 5)
 

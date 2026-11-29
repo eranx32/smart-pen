@@ -5,6 +5,11 @@ __pycache__/
 venv/
 .idea/
 
+# ML raw datasets & debug previews (keep small .pt weights tracked)
+software/ml/data/
+software/ml/hebrew_dataset/
+software/models/*_sanity_check.png
+
 # PlatformIO / Visual Studio / VS Code
 .pio/
 .vscode/
