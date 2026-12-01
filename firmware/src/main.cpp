@@ -2,6 +2,15 @@
 #include <Wire.h>
 #include <SPI.h>
 #include <math.h>
+#include "tiny_pen_engine.h"
+#include "tiny_pen_rasterizer.h"
+#include "tiny_pen_weights_en.h"
+#include "tiny_pen_weights_he.h"
+
+OnChipStrokeCapture stroke_capture;
+PenCharsetMode current_charset = PEN_MODE_HEB;  // Switch live via Serial: 'E', 'N', or 'H'
+uint8_t pen_img_28x28[28 * 28];
+
 
 // ============================================================
 // Pin Definitions (ESP32-C3 Custom PCB)
@@ -341,4 +350,22 @@ void loop() {
   Serial.print("PosX:");  Serial.print(pos_x, 4);
   Serial.print(",PosY:"); Serial.print(pos_y, 4);
   Serial.print(",Btn:");  Serial.println(isPressed);
+  // Optional: switch recognition mode live from Serial Monitor ('E'=ENG, 'N'=NUM, 'H'=HEB)
+  while (Serial.available() > 0) {
+    char cmd = Serial.read();
+    if (cmd == 'E' || cmd == 'e') { current_charset = PEN_MODE_ENG; Serial.println("MODE:ENG"); }
+    else if (cmd == 'N' || cmd == 'n') { current_charset = PEN_MODE_NUM; Serial.println("MODE:NUM"); }
+    else if (cmd == 'H' || cmd == 'h') { current_charset = PEN_MODE_HEB; Serial.println("MODE:HEB"); }
+  }
+
+  // Feed 3D-fused coordinates into on-chip stroke capture & run INT8 TinyPenCNN
+  float raw_h_px = 0.0f;
+  if (stroke_capture.update(posX, posY, btnPressed, millis(), pen_img_28x28, raw_h_px)) {
+    const TinyPenModel& active_model =
+        (current_charset == PEN_MODE_HEB) ? TINY_PEN_MODEL_HE : TINY_PEN_MODEL_EN;
+
+    TinyPenPrediction pred = tiny_pen_predict(active_model, pen_img_28x28, current_charset, raw_h_px);
+    Serial.printf("CHAR:%s,CONF:%.1f,MS:%lu,H:%.0f\n",
+                  pred.label, pred.confidence * 100.0f, (unsigned long)pred.infer_ms, raw_h_px);
+  }
 }
