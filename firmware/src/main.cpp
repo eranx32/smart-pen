@@ -9,7 +9,6 @@
 
 OnChipStrokeCapture stroke_capture;
 PenCharsetMode current_charset = PEN_MODE_HEB;  // Switch live via Serial: 'E', 'N', or 'H'
-uint8_t pen_img_28x28[28 * 28];
 
 
 // ============================================================
@@ -258,8 +257,19 @@ static inline Vec3 bodyToWorld(const Quat& q, const Vec3& v) {
 }
 
 // ============================================================
-// Application State
+// Application State & FreeRTOS Queues
 // ============================================================
+struct InferJob {
+  uint8_t img[28 * 28];
+  PenCharsetMode mode;
+  float raw_h_px;
+};
+
+struct InferResult {
+  TinyPenPrediction pred;
+  float raw_h_px;
+};
+
 BNO055Hid   imu;
 PMW3901Flow flow;
 
@@ -269,7 +279,95 @@ float pos_y   = 0.0f;
 float cosDesk = 1.0f;
 float sinDesk = 0.0f;
 
-unsigned long lastLoopMs = 0;
+QueueHandle_t inferQueue  = nullptr;
+QueueHandle_t resultQueue = nullptr;
+
+// ============================================================
+// High-Priority 50Hz Sensor & Telemetry Task (Priority 2)
+// Exclusively owns I2C, SPI, Serial, and stroke_capture
+// ============================================================
+void sensorTask(void* pvParameters) {
+  static InferJob txJob;
+  InferResult rxRes;
+
+  TickType_t lastWake = xTaskGetTickCount();
+  const TickType_t period = pdMS_TO_TICKS(20); // Strict 50Hz cadence
+
+  for (;;) {
+    vTaskDelayUntil(&lastWake, period);
+
+    // 1. Read live orientation quaternion from BNO055
+    Quat q;
+    if (imu.readQuaternion(q)) {
+      lastQuat = q;
+    }
+
+    // 2. Read raw optical flow and project onto desk coordinates
+    FlowSample fs = flow.readMotion();
+    if (fs.valid && fs.squal >= MIN_SQUAL && (fs.dx != 0 || fs.dy != 0)) {
+      Vec3 upB = {
+        2.0f * (lastQuat.x * lastQuat.z - lastQuat.w * lastQuat.y),
+        2.0f * (lastQuat.y * lastQuat.z + lastQuat.w * lastQuat.x),
+        1.0f - 2.0f * (lastQuat.x * lastQuat.x + lastQuat.y * lastQuat.y)
+      };
+
+      float cosAlpha = -dot3(CAM_Z_B, upB);
+      if (cosAlpha >= MIN_COS_ALT) {
+        float h = H0 + dot3(R_TIP_B, upB);
+        if (h < 0.15f) h = 0.15f;
+        float d = h / cosAlpha;
+
+        Vec3 cxW = bodyToWorld(lastQuat, CAM_X_B);
+        Vec3 cyW = bodyToWorld(lastQuat, CAM_Y_B);
+
+        float a00 =  cxW.x * cosDesk + cxW.y * sinDesk;
+        float a01 = -cxW.x * sinDesk + cxW.y * cosDesk;
+        float a10 =  cyW.x * cosDesk + cyW.y * sinDesk;
+        float a11 = -cyW.x * sinDesk + cyW.y * cosDesk;
+
+        float det = a00 * a11 - a01 * a10;
+        if (fabsf(det) >= MIN_COS_ALT) {
+          float scale = (d / det) * DRAW_SCALE;
+          float dx = (float)fs.dx;
+          float dy = (float)fs.dy;
+
+          pos_x += scale * ( a11 * dx - a01 * dy);
+          pos_y += scale * (-a10 * dx + a00 * dy);
+        }
+      }
+    }
+
+    int isPressed = (digitalRead(PEN_BTN_PIN) == LOW) ? 1 : 0;
+
+    // 3. Stream telemetry over Serial to host Python canvas
+    Serial.print("PosX:");  Serial.print(pos_x, 4);
+    Serial.print(",PosY:"); Serial.print(pos_y, 4);
+    Serial.print(",Btn:");  Serial.println(isPressed);
+
+    // 4. Print any finished AI predictions asynchronously without stalling sensors
+    while (xQueueReceive(resultQueue, &rxRes, 0) == pdTRUE) {
+      Serial.printf("CHAR:%s,CONF:%.1f,MS:%lu,H:%.0f\n",
+                    rxRes.pred.label,
+                    rxRes.pred.confidence * 100.0f,
+                    (unsigned long)rxRes.pred.infer_ms,
+                    rxRes.raw_h_px);
+    }
+
+    // 5. Handle live mode switch commands from Serial ('E'=ENG, 'N'=NUM, 'H'=HEB)
+    while (Serial.available() > 0) {
+      char cmd = Serial.read();
+      if (cmd == 'E' || cmd == 'e')      { current_charset = PEN_MODE_ENG; Serial.println("MODE:ENG"); }
+      else if (cmd == 'N' || cmd == 'n') { current_charset = PEN_MODE_NUM; Serial.println("MODE:NUM"); }
+      else if (cmd == 'H' || cmd == 'h') { current_charset = PEN_MODE_HEB; Serial.println("MODE:HEB"); }
+    }
+
+    // 6. Capture strokes and offload completed 28x28 character to low-priority AI task
+    if (stroke_capture.update(pos_x, pos_y, isPressed, millis(), txJob.img, txJob.raw_h_px)) {
+      txJob.mode = current_charset;
+      xQueueSend(inferQueue, &txJob, 0); // Non-blocking enqueue
+    }
+  }
+}
 
 void setup() {
   Serial.begin(115200);
@@ -293,79 +391,30 @@ void setup() {
 
   delay(300);
   imu.readQuaternion(lastQuat);
-  lastLoopMs = millis();
+
+  // Create inter-task queues (3 pending characters = ~2.4 KB RAM)
+  inferQueue  = xQueueCreate(3, sizeof(InferJob));
+  resultQueue = xQueueCreate(4, sizeof(InferResult));
+
+  // Spawn high-priority 50Hz sensor task (preempts Arduino loopTask at priority 1)
+  xTaskCreate(sensorTask, "SensorTask", 4096, nullptr, 2, nullptr);
 }
 
+// ============================================================
+// Low-Priority Background AI Inference Task (Arduino loopTask, Priority 1)
+// ============================================================
 void loop() {
-  unsigned long nowMs = millis();
-  if (nowMs - lastLoopMs < 20) return; // Steady 50Hz loop
-  lastLoopMs = nowMs;
+  static InferJob rxJob;
 
-  // 1. Read live orientation quaternion from BNO055
-  Quat q;
-  if (imu.readQuaternion(q)) {
-    lastQuat = q;
-  }
-
-  // 2. Read raw optical flow and project onto desk coordinates dynamically
-  FlowSample fs = flow.readMotion();
-  if (fs.valid && fs.squal >= MIN_SQUAL && (fs.dx != 0 || fs.dy != 0)) {
-    // World Up vector expressed in Body frame (3rd row of R_WB)
-    Vec3 upB = {
-      2.0f * (lastQuat.x * lastQuat.z - lastQuat.w * lastQuat.y),
-      2.0f * (lastQuat.y * lastQuat.z + lastQuat.w * lastQuat.x),
-      1.0f - 2.0f * (lastQuat.x * lastQuat.x + lastQuat.y * lastQuat.y)
-    };
-
-    float cosAlpha = -dot3(CAM_Z_B, upB);
-    if (cosAlpha >= MIN_COS_ALT) {
-      float h = H0 + dot3(R_TIP_B, upB);
-      if (h < 0.15f) h = 0.15f;
-      float d = h / cosAlpha;
-
-      Vec3 cxW = bodyToWorld(lastQuat, CAM_X_B);
-      Vec3 cyW = bodyToWorld(lastQuat, CAM_Y_B);
-
-      // Project camera axes onto Desk Right and Desk Forward
-      float a00 =  cxW.x * cosDesk + cxW.y * sinDesk;
-      float a01 = -cxW.x * sinDesk + cxW.y * cosDesk;
-      float a10 =  cyW.x * cosDesk + cyW.y * sinDesk;
-      float a11 = -cyW.x * sinDesk + cyW.y * cosDesk;
-
-      float det = a00 * a11 - a01 * a10;
-      if (fabsf(det) >= MIN_COS_ALT) {
-        float scale = (d / det) * DRAW_SCALE;
-        float dx = (float)fs.dx;
-        float dy = (float)fs.dy;
-
-        pos_x += scale * ( a11 * dx - a01 * dy);
-        pos_y += scale * (-a10 * dx + a00 * dy);
-      }
-    }
-  }
-
-  int isPressed = (digitalRead(PEN_BTN_PIN) == LOW) ? 1 : 0;
-
-  // 3. Stream telemetry over Serial to host Python canvas
-  Serial.print("PosX:");  Serial.print(pos_x, 4);
-  Serial.print(",PosY:"); Serial.print(pos_y, 4);
-  Serial.print(",Btn:");  Serial.println(isPressed);
-  // Optional: switch recognition mode live from Serial Monitor ('E'=ENG, 'N'=NUM, 'H'=HEB)
-  while (Serial.available() > 0) {
-    char cmd = Serial.read();
-    if (cmd == 'E' || cmd == 'e') { current_charset = PEN_MODE_ENG; Serial.println("MODE:ENG"); }
-    else if (cmd == 'N' || cmd == 'n') { current_charset = PEN_MODE_NUM; Serial.println("MODE:NUM"); }
-    else if (cmd == 'H' || cmd == 'h') { current_charset = PEN_MODE_HEB; Serial.println("MODE:HEB"); }
-  }
-
-  // Feed 3D-fused coordinates into on-chip stroke capture & run INT8 TinyPenCNN
-  float raw_h_px = 0.0f;
-  if (stroke_capture.update(posX, posY, btnPressed, millis(), pen_img_28x28, raw_h_px)) {
+  // Block at 0% CPU until sensorTask enqueues a finished character
+  if (xQueueReceive(inferQueue, &rxJob, portMAX_DELAY) == pdTRUE) {
     const TinyPenModel& active_model =
-        (current_charset == PEN_MODE_HEB) ? TINY_PEN_MODEL_HE : TINY_PEN_MODEL_EN;
+        (rxJob.mode == PEN_MODE_HEB) ? TINY_PEN_MODEL_HE : TINY_PEN_MODEL_EN;
 
-    TinyPenPrediction pred = tiny_pen_predict(active_model, pen_img_28x28, current_charset, raw_h_px);
-    Serial.printf("CHAR:%s,CONF:%.1f,MS:%lu,H:%.0f\n",
-                  pred.label, pred.confidence * 100.0f, (unsigned long)pred.infer_ms, raw_h_px);
+    InferResult res;
+    res.pred = tiny_pen_predict(active_model, rxJob.img, rxJob.mode, rxJob.raw_h_px);
+    res.raw_h_px = rxJob.raw_h_px;
+
+    xQueueSend(resultQueue, &res, 0);
   }
 }
