@@ -9,13 +9,13 @@
 
 A custom-PCB digital smart pen built around an **ESP32-C3**, a **PMW3901** optical flow sensor, and a **BNO055** 9-DOF IMU. Unlike fixed-angle optical mice, the pen performs **real-time 3D perspective and tilt de-projection** at 50 Hz so you can write naturally at any hand posture. Powered by a **preemptive FreeRTOS dual-task pipeline** and a **pure C++ INT8 quantized CNN** running directly on the microcontroller, it operates either **completely standalone as a wireless BLE HID Keyboard** (typing directly into smartphones and PCs with zero host software) or **wired over USB Serial** into an interactive Pygame canvas with automatic grid typesetting across **English, Digits, and Hebrew**.
 
-<!-- Optional: uncomment once assets/demo.gif and YouTube video are ready
-## Demo
+## Demo & Hardware
 
-![Smart Pen Demo](assets/demo.gif)
+| Finished Smart Pen | Live Handwriting Recognition |
+| :---: | :---: |
+| <img src="assets/smart_pen_hardware.jpg" width="380" alt="Smart Pen Hardware"/> | <img src="assets/demo.gif" width="420" alt="Smart Pen Live Demo"/> |
 
-[![Watch Full Demo on YouTube](assets/video_thumb.png)](https://youtu.be/YOUR_VIDEO_ID)
--->
+[![Watch Full Demo on YouTube](https://img.shields.io/badge/YouTube-Watch%20Full%20Demo%20(Hebrew%20%7C%20English%20%7C%20Numbers)-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://youtu.be/dMJ_mrxeLXE)
 
 ---
 
