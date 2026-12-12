@@ -1,0 +1,24 @@
+# Python & PyCharm
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.idea/
+
+# ML raw datasets & debug previews (keep small .pt weights tracked)
+software/ml/data/
+software/ml/hebrew_dataset/
+software/models/*_sanity_check.png
+
+# PlatformIO / Visual Studio / VS Code
+.pio/
+.vscode/
+.vs/
+build/
+*.bin
+*.elf
+*.map
+
+# OS junk
+.DS_Store
+Thumbs.db
